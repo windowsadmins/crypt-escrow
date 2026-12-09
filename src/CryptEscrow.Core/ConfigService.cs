@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.Versioning;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
@@ -501,7 +502,15 @@ public class ConfigService
     /// <summary>
     /// Loads the legacy YAML file. Returns null when it is absent, unreadable, or could
     /// have been written by an account other than SYSTEM and Administrators.
+    /// The published binaries are trimmed, and YamlDotNet builds these types through
+    /// reflection, so their constructors and properties are kept explicitly; without
+    /// that, every file fails at line 1 with "Exception during deserialization".
     /// </summary>
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(CryptEscrowConfig))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(ServerConfig))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(AuthConfig))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(EscrowConfig))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(LoggingConfig))]
     public static CryptEscrowConfig? LoadConfig()
     {
         if (!File.Exists(ConfigPath))
