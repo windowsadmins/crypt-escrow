@@ -158,4 +158,47 @@ public class CryptServerClientTests
         var ex = await act.Should().ThrowAsync<CryptServerAuthException>();
         ex.Which.StatusCode.Should().Be(401);
     }
+
+    [Fact]
+    public async Task VerifyAsync_404_ReportsNotEscrowed()
+    {
+        // The server answers 404 for a device it has no record of.
+        var mock = new MockHttpMessageHandler();
+        mock.When(HttpMethod.Get, $"{BaseUrl}/verify/SN-123/recovery_key/")
+            .Respond(HttpStatusCode.NotFound);
+
+        using var client = new CryptServerClient(BaseUrl, mock);
+
+        var result = await client.VerifyAsync("SN-123");
+
+        result.Escrowed.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task VerifyAsync_ServerError_Throws()
+    {
+        var mock = new MockHttpMessageHandler();
+        mock.When(HttpMethod.Get, $"{BaseUrl}/verify/SN-123/recovery_key/")
+            .Respond(HttpStatusCode.InternalServerError);
+
+        using var client = new CryptServerClient(BaseUrl, mock);
+
+        var act = () => client.VerifyAsync("SN-123");
+
+        await act.Should().ThrowAsync<CryptServerException>();
+    }
+
+    [Fact]
+    public async Task VerifyAsync_Unreachable_Throws()
+    {
+        var mock = new MockHttpMessageHandler();
+        mock.When(HttpMethod.Get, $"{BaseUrl}/verify/SN-123/recovery_key/")
+            .Throw(new HttpRequestException("no route to host"));
+
+        using var client = new CryptServerClient(BaseUrl, mock);
+
+        var act = () => client.VerifyAsync("SN-123");
+
+        await act.Should().ThrowAsync<CryptServerException>();
+    }
 }

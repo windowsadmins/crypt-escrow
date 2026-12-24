@@ -387,6 +387,10 @@ public class CryptServerClient : IDisposable
     /// <summary>
     /// Verifies if a key has been escrowed for a device.
     /// </summary>
+    /// <remarks>
+    /// Throws <see cref="CryptServerException"/> when the server cannot be reached or does
+    /// not give an answer, so that is never read as "not escrowed".
+    /// </remarks>
     public async Task<VerifyResponse> VerifyAsync(string serial, string secretType = "recovery_key")
     {
         var url = $"{_serverUrl}/verify/{Uri.EscapeDataString(serial)}/{Uri.EscapeDataString(secretType)}/";
@@ -411,6 +415,12 @@ public class CryptServerClient : IDisposable
                 throw new CryptServerAuthException("Invalid API key.", (int)response.StatusCode);
             }
             
+            // The server has no record of this device.
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return new VerifyResponse { Escrowed = false };
+            }
+            
             response.EnsureSuccessStatusCode();
 
             var json = await response.Content.ReadAsStringAsync();
@@ -423,8 +433,7 @@ public class CryptServerClient : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error(ex, "Failed to verify escrow status");
-            return new VerifyResponse { Escrowed = false, Error = ex.Message };
+            throw new CryptServerException($"Could not verify with the server: {ex.Message}", ex);
         }
     }
 
