@@ -6,4 +6,8 @@ product:
   description: BitLocker recovery key escrow to Crypt Server with key rotation support
 signing_certificate: ${SIGNING_CERT_CN}
 postinstall_action: none
+# Earlier packages of the same tool under other UpgradeCodes, removed on install
+# so only one entry is left in Programs and Features.
+supersedes:
+  - '44A45532-DF18-5FD6-90F3-5F231E900FAD'
 install_location: 'C:\Program Files\Crypt'
