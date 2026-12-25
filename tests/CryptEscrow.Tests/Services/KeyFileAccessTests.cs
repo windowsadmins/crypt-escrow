@@ -82,6 +82,120 @@ public sealed class KeyFileAccessTests : IDisposable
         UsersCanRead("mtls.bin").Should().BeFalse("an administrator locked it down");
     }
 
+    private static FileSystemAccessRule Allow(SecurityIdentifier sid, FileSystemRights rights,
+        InheritanceFlags inheritance = InheritanceFlags.None, PropagationFlags propagation = PropagationFlags.None) =>
+        new(sid, rights, inheritance, propagation, AccessControlType.Allow);
+
+    private void WriteKeyGrantingAnUnknownAccount()
+    {
+        Write("shared.key", protect: true);
+        var file = new FileInfo(Path.Combine(_data, "shared.key"));
+        var security = file.GetAccessControl();
+        security.AddAccessRule(Allow(EntraUser, FileSystemRights.FullControl));
+        file.SetAccessControl(security);
+    }
+
+    /// <summary>A folder whose own ACL looks locked but hands Users write access to what is in it.</summary>
+    private DirectoryInfo CreateInheritOnlyWriteFolder()
+    {
+        const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        var folder = Directory.CreateDirectory(Path.Combine(_data, "drop"));
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(Allow(System, FileSystemRights.FullControl, all));
+        security.AddAccessRule(Allow(Administrators, FileSystemRights.FullControl, all));
+        security.AddAccessRule(Allow(Users, FileSystemRights.Modify, all, PropagationFlags.InheritOnly));
+        folder.SetAccessControl(security);
+        return folder;
+    }
+
+    private static bool UsersCanWriteInto(DirectoryInfo folder) =>
+        folder.GetAccessControl()
+            .GetAccessRules(true, true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .Any(r => r.AccessControlType == AccessControlType.Allow && r.IdentityReference.Equals(Users) &&
+                      r.FileSystemRights.HasFlag(FileSystemRights.WriteData));
+
+    /// <summary>A protected entry from a time when the data folder itself was not locked.</summary>
+    private FileInfo CreateProtectedFileUnderAnUnlockedFolder()
+    {
+        Directory.CreateDirectory(Path.Combine(_data, "logs"));
+        Write(Path.Combine("logs", "held.txt"), protect: true);
+        var folder = new DirectoryInfo(_data);
+        var security = folder.GetAccessControl();
+        security.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+        folder.SetAccessControl(security);
+        return new FileInfo(Path.Combine(_data, "logs", "held.txt"));
+    }
+
+    private void SystemRun(bool wasLocked, SecurityIdentifier owner) =>
+        DataDirectoryGuard.Secure(_data, lockAcl: true, ownerOf: _ => owner, folderWasLocked: wasLocked);
+
+    [Fact]
+    public void SystemRunRestrictsAKeyGrantingAnUnknownAccount()
+    {
+        WriteKeyGrantingAnUnknownAccount();
+
+        SystemRun(wasLocked: true, EntraUser);
+
+        UsersCanRead("shared.key").Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SystemRunResetsAFolderWithAnInheritOnlyWriteEntry(bool trustedOwner)
+    {
+        var folder = CreateInheritOnlyWriteFolder();
+
+        SystemRun(wasLocked: true, trustedOwner ? System : EntraUser);
+
+        UsersCanWriteInto(folder).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SystemRunKeepsNoPermissionsFromBeforeTheFolderWasLocked(bool trustedOwner)
+    {
+        var file = CreateProtectedFileUnderAnUnlockedFolder();
+
+        SystemRun(wasLocked: false, trustedOwner ? System : EntraUser);
+
+        file.GetAccessControl().AreAccessRulesProtected.Should().BeFalse();
+    }
+
+    [Fact]
+    public void InstallerRestrictsAKeyGrantingAnUnknownAccount()
+    {
+        WriteKeyGrantingAnUnknownAccount();
+
+        RunInstallerLockdown();
+
+        UsersCanRead("shared.key").Should().BeFalse();
+    }
+
+    [Fact]
+    public void InstallerResetsAFolderWithAnInheritOnlyWriteEntry()
+    {
+        var folder = CreateInheritOnlyWriteFolder();
+
+        RunInstallerLockdown();
+
+        UsersCanWriteInto(folder).Should().BeFalse();
+    }
+
+    [Fact]
+    public void InstallerKeepsNoPermissionsFromBeforeTheFolderWasLocked()
+    {
+        var file = CreateProtectedFileUnderAnUnlockedFolder();
+
+        RunInstallerLockdown();
+
+        file.GetAccessControl().AreAccessRulesProtected.Should().BeFalse();
+        UsersCanRead("client.key").Should().BeFalse();
+    }
+
     /// <summary>The data folder section of the package postinstall, run against the temp folder.</summary>
     private void RunInstallerLockdown()
     {

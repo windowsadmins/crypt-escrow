@@ -172,24 +172,22 @@ internal static class DataDirectoryGuard
                         break;
 
                     case Action.Normalise:
-                        if (lockAcl && RestrictExposedKey(entry, notes))
-                            break;
                         if (lockAcl)
                         {
-                            Normalise(entry);
+                            Normalise(entry, wasLocked, notes);
                             notes.Add($"Set the owner of {entry.FullName} to Administrators (was {owner?.Value ?? "unknown"})");
                         }
                         if (entry is DirectoryInfo normalised) Sweep(normalised, root, quarantine, wasLocked, lockAcl, ownerOf, notes);
                         break;
 
                     default:
-                        // An administrator's file stays, but an entry of its own that lets
-                        // others write it goes: it inherits the folder's ACL instead.
-                        if (lockAcl && !RestrictExposedKey(entry, notes) && entry is FileInfo file &&
-                            TrustedFile.Evaluate(file.FullName, file.GetAccessControl(), ownerVouchedByParent: true) is { } reason)
+                        // An administrator's entry stays, but permissions of its own that let
+                        // others write it, or read a key, or that date from before the folder
+                        // was locked, go.
+                        if (lockAcl && MustReplaceAccess(entry, wasLocked) is { } reason)
                         {
-                            Normalise(file);
-                            notes.Add($"Reset permissions on {file.FullName}: {reason}");
+                            Normalise(entry, wasLocked, notes);
+                            notes.Add($"Reset permissions on {entry.FullName}: {reason}");
                         }
                         if (entry is DirectoryInfo keep) Sweep(keep, root, quarantine, wasLocked, lockAcl, ownerOf, notes);
                         break;
@@ -230,71 +228,71 @@ internal static class DataDirectoryGuard
         Users
     ];
 
-    /// <summary>
-    /// Restricts a client certificate key that every user can read to SYSTEM and
-    /// Administrators. False when <paramref name="entry"/> is not such a file.
-    /// </summary>
-    private static bool RestrictExposedKey(FileSystemInfo entry, List<string> notes)
-    {
-        if (entry is not FileInfo file || !KeyExtensions.Contains(file.Extension, StringComparer.OrdinalIgnoreCase))
-            return false;
+    private static bool IsKeyFile(FileSystemInfo entry) =>
+        entry is FileInfo && KeyExtensions.Contains(entry.Extension, StringComparer.OrdinalIgnoreCase);
 
-        var exposed = file.GetAccessControl(AccessControlSections.Access)
-            .GetAccessRules(true, true, typeof(SecurityIdentifier))
+    private static bool EveryUserCanRead(FileSystemSecurity security) =>
+        security.GetAccessRules(true, true, typeof(SecurityIdentifier))
             .Cast<FileSystemAccessRule>()
             .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
                          EveryUser.Contains(rule.IdentityReference) &&
                          rule.FileSystemRights.HasFlag(FileSystemRights.ReadData));
-        if (!exposed)
-            return false;
 
-        var security = new FileSecurity();
-        security.SetOwner(Administrators);
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        security.AddAccessRule(new FileSystemAccessRule(System, FileSystemRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(Administrators, FileSystemRights.FullControl, AccessControlType.Allow));
-        file.SetAccessControl(security);
-        notes.Add($"Restricted {file.FullName} to SYSTEM and Administrators: every user could read this key");
-        return true;
+    private static FileSystemSecurity AccessOf(FileSystemInfo entry) =>
+        entry is DirectoryInfo dir
+            ? dir.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access)
+            : ((FileInfo)entry).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+
+    /// <summary>Why permissions let a non-administrator change the entry, or null.</summary>
+    private static string? WhyWritable(FileSystemInfo entry, FileSystemSecurity security) =>
+        TrustedFile.Evaluate(entry.FullName, security, ownerVouchedByParent: true, strict: entry is DirectoryInfo);
+
+    /// <summary>Why an administrator's entry may not keep its permissions, or null when it may.</summary>
+    private static string? MustReplaceAccess(FileSystemInfo entry, bool wasLocked)
+    {
+        var security = AccessOf(entry);
+        if (IsKeyFile(entry) && EveryUserCanRead(security))
+            return "every user could read this key";
+        if (!wasLocked && security.AreAccessRulesProtected)
+            return "they date from before the folder was locked";
+        return WhyWritable(entry, security);
     }
 
     /// <summary>
     /// Owner Administrators, explicit entries dropped, the folder's ACL inherited again.
-    /// Permissions already locked against non-administrators are left as they are.
+    /// Permissions locked against non-administrators in an already locked folder are kept.
+    /// A key file never inherits, because the folder lets Users read: it is restricted to
+    /// SYSTEM and Administrators instead.
     /// </summary>
-    private static void Normalise(FileSystemInfo entry)
+    private static void Normalise(FileSystemInfo entry, bool wasLocked, List<string> notes)
     {
-        var current = entry is DirectoryInfo d
-            ? (FileSystemSecurity)d.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access)
-            : ((FileInfo)entry).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
-        if (current.AreAccessRulesProtected &&
-            TrustedFile.Evaluate(entry.FullName, current, ownerVouchedByParent: true) is null)
-        {
-            if (entry is DirectoryInfo lockedDir)
-            {
-                var owner = new DirectorySecurity();
-                owner.SetOwner(Administrators);
-                lockedDir.SetAccessControl(owner);
-            }
-            else
-            {
-                var owner = new FileSecurity();
-                owner.SetOwner(Administrators);
-                ((FileInfo)entry).SetAccessControl(owner);
-            }
-        }
-        else if (entry is DirectoryInfo dir)
+        var current = AccessOf(entry);
+        var keep = wasLocked && current.AreAccessRulesProtected && WhyWritable(entry, current) is null &&
+                   !(IsKeyFile(entry) && EveryUserCanRead(current));
+
+        if (entry is DirectoryInfo dir)
         {
             var security = new DirectorySecurity();
             security.SetOwner(Administrators);
-            security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+            if (!keep)
+                security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
             dir.SetAccessControl(security);
         }
         else if (entry is FileInfo file)
         {
             var security = new FileSecurity();
             security.SetOwner(Administrators);
-            security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+            if (!keep && IsKeyFile(file))
+            {
+                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                security.AddAccessRule(new FileSystemAccessRule(System, FileSystemRights.FullControl, AccessControlType.Allow));
+                security.AddAccessRule(new FileSystemAccessRule(Administrators, FileSystemRights.FullControl, AccessControlType.Allow));
+                notes.Add($"Restricted {file.FullName} to SYSTEM and Administrators");
+            }
+            else if (!keep)
+            {
+                security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+            }
             file.SetAccessControl(security);
         }
     }
