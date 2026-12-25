@@ -162,7 +162,7 @@ public sealed class KeyFileAccessTests : IDisposable
 
         SystemRun(wasLocked: false, trustedOwner ? System : EntraUser);
 
-        file.GetAccessControl().AreAccessRulesProtected.Should().BeFalse();
+        AssertAdministratorsOnly(file);
     }
 
     [Fact]
@@ -192,8 +192,128 @@ public sealed class KeyFileAccessTests : IDisposable
 
         RunInstallerLockdown();
 
-        file.GetAccessControl().AreAccessRulesProtected.Should().BeFalse();
+        AssertAdministratorsOnly(file);
         UsersCanRead("client.key").Should().BeFalse();
+    }
+
+    private static void AssertAdministratorsOnly(FileSystemInfo entry)
+    {
+        FileSystemSecurity security = entry is DirectoryInfo dir
+            ? dir.GetAccessControl()
+            : ((FileInfo)entry).GetAccessControl();
+        security.AreAccessRulesProtected.Should().BeTrue();
+        security.GetAccessRules(true, true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .Select(r => (SecurityIdentifier)r.IdentityReference)
+            .Should().OnlyContain(sid => sid == System || sid == Administrators);
+    }
+
+    /// <summary>Locked down by hand, under a name that does not say it is a key.</summary>
+    private FileInfo WriteLockedFileGrantingAnUnknownAccount()
+    {
+        var file = new FileInfo(Path.Combine(_data, "mtls.bin"));
+        var security = file.GetAccessControl();
+        security.AddAccessRule(Allow(EntraUser, FileSystemRights.FullControl));
+        file.SetAccessControl(security);
+        return file;
+    }
+
+    private (DirectoryInfo Folder, FileInfo Child) CreateLockedFolderGrantingAnUnknownAccount()
+    {
+        const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        var folder = Directory.CreateDirectory(Path.Combine(_data, "private"));
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        foreach (var sid in new[] { System, Administrators, EntraUser })
+            security.AddAccessRule(Allow(sid, FileSystemRights.FullControl, all));
+        folder.SetAccessControl(security);
+        var child = new FileInfo(Path.Combine(folder.FullName, "secret.bin"));
+        File.WriteAllText(child.FullName, "x");
+        return (folder, child);
+    }
+
+    private void AddInheritOnlyWriteToTheDataFolder(WellKnownSidType group)
+    {
+        var folder = new DirectoryInfo(_data);
+        var security = folder.GetAccessControl();
+        security.AddAccessRule(Allow(new SecurityIdentifier(group, null), FileSystemRights.Modify,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.InheritOnly));
+        folder.SetAccessControl(security);
+    }
+
+    private bool AnyoneElseCanWriteBelowTheDataFolder() =>
+        new DirectoryInfo(_data).GetAccessControl()
+            .GetAccessRules(true, true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .Any(r => r.AccessControlType == AccessControlType.Allow &&
+                      !r.IdentityReference.Equals(System) && !r.IdentityReference.Equals(Administrators) &&
+                      r.FileSystemRights.HasFlag(FileSystemRights.WriteData));
+
+    [Fact]
+    public void SystemRunNeverWidensALockedFile()
+    {
+        var file = WriteLockedFileGrantingAnUnknownAccount();
+
+        SystemRun(wasLocked: true, EntraUser);
+
+        AssertAdministratorsOnly(file);
+    }
+
+    [Fact]
+    public void SystemRunNeverWidensALockedFolder()
+    {
+        var (folder, child) = CreateLockedFolderGrantingAnUnknownAccount();
+
+        SystemRun(wasLocked: true, EntraUser);
+
+        AssertAdministratorsOnly(folder);
+        UsersCanRead(Path.Combine("private", child.Name)).Should().BeFalse();
+    }
+
+    [Fact]
+    public void InstallerNeverWidensALockedFile()
+    {
+        var file = WriteLockedFileGrantingAnUnknownAccount();
+
+        RunInstallerLockdown();
+
+        AssertAdministratorsOnly(file);
+    }
+
+    [Fact]
+    public void InstallerNeverWidensALockedFolder()
+    {
+        var (folder, child) = CreateLockedFolderGrantingAnUnknownAccount();
+
+        RunInstallerLockdown();
+
+        AssertAdministratorsOnly(folder);
+        UsersCanRead(Path.Combine("private", child.Name)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(WellKnownSidType.BuiltinUsersSid)]
+    [InlineData(WellKnownSidType.WorldSid)]
+    public void SystemRunReappliesTheFolderAclOverAnInheritOnlyWriteEntry(WellKnownSidType group)
+    {
+        AddInheritOnlyWriteToTheDataFolder(group);
+        TrustedFile.WhyUntrusted(Path.Combine(_data, "config.yaml")).Should().NotBeNull();
+
+        DataDirectoryGuard.Secure(_data, lockAcl: true, ownerOf: _ => System);
+
+        AnyoneElseCanWriteBelowTheDataFolder().Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(WellKnownSidType.BuiltinUsersSid)]
+    [InlineData(WellKnownSidType.WorldSid)]
+    public void InstallerReappliesTheFolderAclOverAnInheritOnlyWriteEntry(WellKnownSidType group)
+    {
+        AddInheritOnlyWriteToTheDataFolder(group);
+
+        RunInstallerLockdown();
+
+        AnyoneElseCanWriteBelowTheDataFolder().Should().BeFalse();
     }
 
     /// <summary>The data folder section of the package postinstall, run against the temp folder.</summary>

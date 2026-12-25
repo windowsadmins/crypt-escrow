@@ -58,7 +58,7 @@ internal static class DataDirectoryGuard
     /// one else may create, delete or re-permission anything, and nothing is inherited.
     /// </summary>
     internal static bool IsLocked(string root, DirectorySecurity security) =>
-        security.AreAccessRulesProtected && TrustedFile.Evaluate(root, security) is null;
+        security.AreAccessRulesProtected && TrustedFile.Evaluate(root, security, strict: true) is null;
 
     /// <summary>
     /// Locks <paramref name="root"/> down and returns one line per thing it changed or
@@ -259,10 +259,28 @@ internal static class DataDirectoryGuard
     }
 
     /// <summary>
-    /// Owner Administrators, explicit entries dropped, the folder's ACL inherited again.
-    /// Permissions locked against non-administrators in an already locked folder are kept.
-    /// A key file never inherits, because the folder lets Users read: it is restricted to
-    /// SYSTEM and Administrators instead.
+    /// Whether every user can already read the file, or what the folder holds.
+    /// </summary>
+    private static bool AlreadyReadableByEveryUser(FileSystemInfo entry, FileSystemSecurity security)
+    {
+        if (entry is not DirectoryInfo)
+            return EveryUserCanRead(security);
+
+        const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        return security.GetAccessRules(true, true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                         EveryUser.Contains(rule.IdentityReference) &&
+                         rule.InheritanceFlags == all &&
+                         rule.FileSystemRights.HasFlag(FileSystemRights.ReadData));
+    }
+
+    /// <summary>
+    /// Owner Administrators. Permissions locked against non-administrators in an already
+    /// locked folder are kept. Otherwise they are replaced, never by wider read access:
+    /// the folder's ACL, which lets Users read, is inherited again only by what already
+    /// inherited or was readable by every user. Anything else, and any key file, is
+    /// restricted to SYSTEM and Administrators.
     /// </summary>
     private static void Normalise(FileSystemInfo entry, bool wasLocked, List<string> notes)
     {
@@ -270,19 +288,32 @@ internal static class DataDirectoryGuard
         var keep = wasLocked && current.AreAccessRulesProtected && WhyWritable(entry, current) is null &&
                    !(IsKeyFile(entry) && EveryUserCanRead(current));
 
+        var restrict = !keep && (IsKeyFile(entry) ||
+                                 (current.AreAccessRulesProtected && !AlreadyReadableByEveryUser(entry, current)));
+
         if (entry is DirectoryInfo dir)
         {
             var security = new DirectorySecurity();
             security.SetOwner(Administrators);
-            if (!keep)
+            if (restrict)
+            {
+                const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                security.AddAccessRule(new FileSystemAccessRule(System, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow));
+                security.AddAccessRule(new FileSystemAccessRule(Administrators, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow));
+                notes.Add($"Restricted {dir.FullName} to SYSTEM and Administrators");
+            }
+            else if (!keep)
+            {
                 security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+            }
             dir.SetAccessControl(security);
         }
         else if (entry is FileInfo file)
         {
             var security = new FileSecurity();
             security.SetOwner(Administrators);
-            if (!keep && IsKeyFile(file))
+            if (restrict)
             {
                 security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                 security.AddAccessRule(new FileSystemAccessRule(System, FileSystemRights.FullControl, AccessControlType.Allow));

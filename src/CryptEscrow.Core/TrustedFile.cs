@@ -69,7 +69,7 @@ internal static class TrustedFile
             // owner has to be an administrator.
             var reason = Evaluate(folder.FullName,
                 folder.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access),
-                ownerVouchedByParent: false);
+                ownerVouchedByParent: false, strict: true);
             if (reason is not null)
                 return reason;
 
