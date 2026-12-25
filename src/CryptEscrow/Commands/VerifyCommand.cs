@@ -43,6 +43,11 @@ public static class VerifyCommand
                 return ExitCodes.NoRecoveryProtector;
             }
         }
+        catch (CryptServerAuthException ex)
+        {
+            Log.Error("Authentication error: {Message}", ex.Message);
+            return ExitCodes.AuthenticationError;
+        }
         catch (Exception ex)
         {
             Log.Error(ex, "Failed to verify escrow status");

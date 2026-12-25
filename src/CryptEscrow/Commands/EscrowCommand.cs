@@ -80,31 +80,11 @@ public static class EscrowCommand
                 {
                     // Verify with server that the key is actually escrowed
                     using var verifyClient = new CryptServerClient(url, skipCertCheck, authConfig);
-                    
-                    try
+
+                    var exitCode = await CheckCachedEscrowAsync(verifyClient, serial, protector.KeyProtectorId);
+                    if (exitCode is not null)
                     {
-                        var verifyResult = await verifyClient.VerifyAsync(serial);
-                        
-                        if (verifyResult.Escrowed)
-                        {
-                            Log.Information("Key already escrowed and verified on server (protector: {Id})", protector.KeyProtectorId);
-                            return ExitCodes.AlreadyEscrowed;
-                        }
-                        else
-                        {
-                            Log.Warning("Local cache shows escrowed but server has no record. Re-escrowing...");
-                            // Continue to escrow
-                        }
-                    }
-                    catch (CryptServerAuthException ex)
-                    {
-                        Log.Error("Server authentication failed: {Message}", ex.Message);
-                        return ExitCodes.AuthenticationError;
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warning("Could not verify with server ({Error}). Assuming cached escrow is valid.", ex.Message);
-                        return ExitCodes.AlreadyEscrowed;
+                        return exitCode.Value;
                     }
                 }
             }
@@ -154,6 +134,39 @@ public static class EscrowCommand
         {
             Log.Error(ex, "Failed to escrow key to Crypt Server");
             return ExitCodes.NetworkError;
+        }
+    }
+
+    /// <summary>
+    /// Asks the server about a key the local marker says is escrowed. Returns the exit code
+    /// to stop with, or null when the key has to be sent.
+    /// </summary>
+    internal static async Task<int?> CheckCachedEscrowAsync(CryptServerClient client, string serial, string protectorId)
+    {
+        try
+        {
+            var verifyResult = await client.VerifyAsync(serial);
+
+            if (verifyResult.Escrowed)
+            {
+                Log.Information("Key already escrowed and verified on server (protector: {Id})", protectorId);
+                return ExitCodes.AlreadyEscrowed;
+            }
+
+            Log.Warning("Local cache shows escrowed but server has no record. Re-escrowing...");
+            return null;
+        }
+        catch (CryptServerAuthException ex)
+        {
+            Log.Error("Server authentication failed: {Message}", ex.Message);
+            return ExitCodes.AuthenticationError;
+        }
+        catch (Exception ex)
+        {
+            // Unconfirmed is not escrowed: send the key, which reports a network error if
+            // the server really is unavailable.
+            Log.Warning("Could not verify with server ({Error}). Re-escrowing...", ex.Message);
+            return null;
         }
     }
 }

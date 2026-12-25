@@ -54,7 +54,7 @@ public partial class BitLockerService
                 }} | ConvertTo-Json -Depth 3 -Compress
             ";
 
-            var (result, error) = await RunPowerShellAsync(script);
+            var (result, error, _) = await RunPowerShellAsync(script);
             
             // Check for access denied error
             if (!string.IsNullOrWhiteSpace(error) && 
@@ -129,7 +129,7 @@ public partial class BitLockerService
                 }} | ConvertTo-Json -Compress
             ";
 
-            var (result, error) = await RunPowerShellAsync(script);
+            var (result, error, _) = await RunPowerShellAsync(script);
             
             // Check for access denied error
             if (!string.IsNullOrWhiteSpace(error) && 
@@ -182,7 +182,13 @@ public partial class BitLockerService
                 Remove-BitLockerKeyProtector -MountPoint '{drive}' -KeyProtectorId '{protectorId}' -ErrorAction Stop
             ";
 
-            await RunPowerShellAsync(script);
+            var (_, _, exitCode) = await RunPowerShellAsync(script);
+            if (exitCode != 0)
+            {
+                Log.Error("Failed to remove protector {Id} from {Drive}", protectorId, drive);
+                return false;
+            }
+
             Log.Information("Removed protector {Id}", protectorId);
             return true;
         }
@@ -193,7 +199,7 @@ public partial class BitLockerService
         }
     }
 
-    private static async Task<(string output, string error)> RunPowerShellAsync(string script)
+    private static async Task<(string output, string error, int exitCode)> RunPowerShellAsync(string script)
     {
         using var process = new Process();
         process.StartInfo = new ProcessStartInfo
@@ -216,7 +222,7 @@ public partial class BitLockerService
             Log.Warning("PowerShell error: {Error}", error.Trim());
         }
 
-        return (output.Trim(), error.Trim());
+        return (output.Trim(), error.Trim(), process.ExitCode);
     }
 
     /// <summary>
