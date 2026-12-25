@@ -56,7 +56,8 @@ public static class ConfigCommand
         try
         {
             ConfigService.SetValue(key, value);
-            Console.WriteLine($"Set {key} = {value}");
+            var shown = IsCredential(key) ? "********" : value;
+            Console.WriteLine($"Set {key} = {shown}");
         }
         catch (UnauthorizedAccessException)
         {
@@ -69,4 +70,7 @@ public static class ConfigCommand
             Console.WriteLine($"Error: {ex.Message}");
         }
     }
+
+    private static bool IsCredential(string key) =>
+        SecretStore.IsSecret(ConfigService.SettableKeys.TryGetValue(key, out var name) ? name : key);
 }

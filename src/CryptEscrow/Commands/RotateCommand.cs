@@ -66,13 +66,17 @@ public static class RotateCommand
             var authConfig = ConfigService.GetAuthConfig();
             using var client = new CryptServerClient(url, skipCertCheck, authConfig);
 
-            await client.CheckinAsync(new CheckinRequest
+            var failure = await SendNewKeyAsync(client, new CheckinRequest
             {
                 Serial = serial,
                 RecoveryPassword = newProtector.RecoveryPassword,
                 Username = username,
                 MachineName = machineName
             });
+            if (failure is not null)
+            {
+                return failure.Value;
+            }
 
             Log.Information("New key escrowed successfully");
 
@@ -112,6 +116,24 @@ public static class RotateCommand
         {
             Log.Error(ex, "Access denied");
             return ExitCodes.PermissionDenied;
+        }
+    }
+
+    /// <summary>
+    /// Sends the new key to the server. Returns the exit code to stop with, or null when
+    /// the server has the key.
+    /// </summary>
+    internal static async Task<int?> SendNewKeyAsync(CryptServerClient client, CheckinRequest request)
+    {
+        try
+        {
+            await client.CheckinAsync(request);
+            return null;
+        }
+        catch (CryptServerAuthException ex)
+        {
+            Log.Error("Authentication error: {Message}", ex.Message);
+            return ExitCodes.AuthenticationError;
         }
         catch (CryptServerException ex)
         {
