@@ -30,8 +30,8 @@ A native Windows implementation inspired by the [Mac Crypt client](https://githu
 ### Download Release
 
 Download the latest release from [GitHub Releases](https://github.com/windowsadmins/crypt-escrow/releases):
-- `checkin-x64.exe` - For Intel/AMD systems
-- `checkin-arm64.exe` - For ARM64 systems (Surface Pro X, etc.)
+- `Crypt-x64-<version>.msi` or `checkin-x64.zip` - For Intel/AMD systems
+- `Crypt-arm64-<version>.msi` or `checkin-arm64.zip` - For ARM64 systems (Surface Pro X, etc.)
 
 > **Note:** The binary is named `checkin` (following Mac Crypt convention). When installed via MSI, it is added to `PATH` as `checkin.exe` in `C:\Program Files\Crypt\`.
 
@@ -346,7 +346,7 @@ For Intune proactive remediation compatibility:
 |------|---------|
 | 0 | Success - key escrowed |
 | 1 | BitLocker not enabled |
-| 2 | No recovery password protector found |
+| 2 | No recovery password protector found, or `verify` found no escrowed key |
 | 3 | Network/server error (retry-able) |
 | 4 | Configuration error |
 | 5 | Key rotation failed |
@@ -360,14 +360,14 @@ For Intune proactive remediation compatibility:
 
 ```powershell
 $result = & "C:\Program Files\Crypt\checkin.exe" verify
-exit $LASTEXITCODE
+if ($LASTEXITCODE -eq 0) { exit 0 } else { exit 1 }
 ```
 
 ### Remediation Script
 
 ```powershell
 $result = & "C:\Program Files\Crypt\checkin.exe" escrow
-exit $LASTEXITCODE
+if ($LASTEXITCODE -in 0, 10) { exit 0 } else { exit 1 }
 ```
 
 ## Building
@@ -376,6 +376,7 @@ exit $LASTEXITCODE
 
 - .NET 10 SDK
 - Windows SDK (for code signing, optional)
+- `cimipkg` from [cimian-pkg](https://github.com/windowsadmins/cimian-pkg) on `PATH` or in `tools\` (for packages)
 
 ### Build Commands
 
@@ -407,10 +408,10 @@ The build script automatically detects code signing certificates from the Window
 
 ## Logging
 
-Logs are written to `C:\ProgramData\ManagedEncryption\logs\crypt-escrow.log`, rolled daily
-with the date appended to the rolled file name and 30 files kept by default. Each line is
-`[yyyy-MM-dd HH:mm:ss] LEVEL  message` in local time, with the level one of `DEBUG`, `INFO`,
-`WARN` or `ERROR`.
+Logs are written to `C:\ProgramData\ManagedEncryption\logs\<yyyy-MM-dd>\crypt-escrow.log`, one
+folder per day, with a structured `events.jsonl` beside it. Day folders are kept for 30 days by
+default. Each line is `[yyyy-MM-dd HH:mm:ss] LEVEL  message` in local time, with the level one of
+`DEBUG`, `INFO`, `WARN` or `ERROR`.
 
 Override the location, level and how many days are kept with the `logging` section of
 `config.yaml` (`file_path`, `level`, `retained_days`). Pass `-v`/`--verbose` to any command to
