@@ -49,7 +49,9 @@ try {
 
 # Locked: not inherited, owned by an administrator, and no one else may create, delete,
 # change or re-permission anything in it.
-function Test-Locked([string]$Path) {
+# -Strict also counts inherit-only, CREATOR OWNER and OWNER RIGHTS entries, for a folder
+# whose permissions what is in it takes on.
+function Test-Locked([string]$Path, [switch]$Strict) {
     $acl = Get-Acl -LiteralPath $Path
     if (-not $acl.AreAccessRulesProtected) { return $false }
     $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -58,9 +60,10 @@ function Test-Locked([string]$Path) {
     $writeMask = [long](0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000)
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -ne 'Allow') { continue }
-        if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        if (-not $Strict -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
         $sid = $rule.IdentityReference.Value
-        if ($trustedOwners -contains $sid -or $adminMembers -contains $sid -or $sid -in 'S-1-3-0', 'S-1-3-4') { continue }
+        if ($trustedOwners -contains $sid -or $adminMembers -contains $sid) { continue }
+        if (-not $Strict -and $sid -in 'S-1-3-0', 'S-1-3-4') { continue }
         if (([long][int]$rule.FileSystemRights -band 0xFFFFFFFFL) -band $writeMask) { return $false }
     }
     return $true
@@ -68,12 +71,21 @@ function Test-Locked([string]$Path) {
 
 # Whether this is the folder's first lockdown decides what happens to files an
 # unresolved account owns: before it, any user could have created them.
-$wasLocked = Test-Locked $configDir
+$wasLocked = Test-Locked $configDir -Strict
 
 # SYSTEM and Administrators full control, Users read, inheritance from ProgramData off.
-& icacls.exe $configDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Could not set permissions on $configDir (icacls exit $LASTEXITCODE)" -ForegroundColor Red
+# The whole list is replaced, so no entry another account was given survives.
+try {
+    $folderAcl = New-Object Security.AccessControl.DirectorySecurity
+    $folderAcl.SetAccessRuleProtection($true, $false)
+    foreach ($grant in @(('S-1-5-18', 'FullControl'), ('S-1-5-32-544', 'FullControl'), ('S-1-5-32-545', 'ReadAndExecute'))) {
+        $folderAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier $grant[0]), $grant[1],
+            'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $configDir -AclObject $folderAcl -ErrorAction Stop
+} catch {
+    Write-Host "Could not set permissions on $configDir`: $_" -ForegroundColor Red
     exit 1
 }
 & icacls.exe $configDir /setowner '*S-1-5-32-544' /Q | Out-Null
@@ -129,8 +141,71 @@ function Protect-Entries([IO.DirectoryInfo]$Directory) {
 }
 Protect-Entries (Get-Item -LiteralPath $configDir -Force)
 
-# Children inherit the folder's ACL and nothing else.
-& icacls.exe "$configDir\*" /reset /T /C /Q 2>&1 | Out-Null
+# Children inherit the folder's ACL, which lets Users read. Permissions an administrator
+# set in an already locked folder are kept when no one else can change what they cover.
+# Replacing permissions never widens read access: the folder's ACL is inherited again only
+# by what already inherited or was readable by every user. Anything else, and any client
+# certificate key, is restricted to SYSTEM and Administrators.
+function Test-KeyFile([IO.FileSystemInfo]$Item) {
+    $Item -is [IO.FileInfo] -and $Item.Extension -in '.pfx', '.p12', '.pem', '.key'
+}
+
+# For a folder, whether every user can read what it holds.
+function Test-EveryUserCanRead([string]$Path) {
+    $isFolder = (Get-Item -LiteralPath $Path -Force).PSIsContainer
+    # ReadData, GENERIC_ALL, GENERIC_READ
+    $readMask = [long](0x1 -bor 0x10000000 -bor 0x80000000L)
+    foreach ($rule in (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        # Everyone, Authenticated Users, Interactive, Users
+        if ($rule.IdentityReference.Value -notin 'S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-32-545') { continue }
+        # ContainerInherit and ObjectInherit
+        if ($isFolder -and ([int]$rule.InheritanceFlags -band 3) -ne 3) { continue }
+        if (([long][int]$rule.FileSystemRights -band 0xFFFFFFFFL) -band $readMask) { return $true }
+    }
+    return $false
+}
+
+# Owner and permissions are applied together, so nothing is readable in between.
+function Protect-Entry([IO.FileSystemInfo]$Item) {
+    if ($Item -is [IO.DirectoryInfo]) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $inherit = 'ContainerInherit, ObjectInherit'
+    } else {
+        $acl = New-Object Security.AccessControl.FileSecurity
+        $inherit = 'None'
+    }
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', $inherit, 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $Item.FullName -AclObject $acl -ErrorAction Stop
+}
+
+function Set-ChildAccess([IO.DirectoryInfo]$Directory) {
+    foreach ($item in $Directory.GetFileSystemInfos()) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        try {
+            $keep = $wasLocked -and (Test-Locked $item.FullName -Strict:($item -is [IO.DirectoryInfo]))
+            $key = Test-KeyFile $item
+            if (-not $keep -or ($key -and (Test-EveryUserCanRead $item.FullName))) {
+                $locked = (Get-Acl -LiteralPath $item.FullName).AreAccessRulesProtected
+                if ($key -or ($locked -and -not (Test-EveryUserCanRead $item.FullName))) {
+                    Protect-Entry $item
+                    Write-Host "Restricted $($item.FullName) to SYSTEM and Administrators" -ForegroundColor Yellow
+                } else {
+                    & icacls.exe $item.FullName /reset /Q | Out-Null
+                }
+            }
+        } catch {
+            Write-Host "Could not set permissions on $($item.FullName): $_" -ForegroundColor Yellow
+        }
+        if ($item -is [IO.DirectoryInfo]) { Set-ChildAccess $item }
+    }
+}
+Set-ChildAccess (Get-Item -LiteralPath $configDir -Force)
 Write-Host "Secured $configDir" -ForegroundColor Green
 
 # Create logs directory

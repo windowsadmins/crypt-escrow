@@ -69,7 +69,7 @@ internal static class TrustedFile
             // owner has to be an administrator.
             var reason = Evaluate(folder.FullName,
                 folder.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access),
-                ownerVouchedByParent: false);
+                ownerVouchedByParent: false, strict: true);
             if (reason is not null)
                 return reason;
 
@@ -87,9 +87,11 @@ internal static class TrustedFile
     /// Null when the owner is acceptable and no non-administrator holds a write right that
     /// applies to the object itself; otherwise why not. <paramref name="ownerVouchedByParent"/>
     /// is true when the object sits in a locked folder, where only an administrator could
-    /// have created it.
+    /// have created it. <paramref name="strict"/> also counts inherit-only, CREATOR OWNER and
+    /// OWNER RIGHTS entries, for a folder whose permissions what is in it takes on.
     /// </summary>
-    internal static string? Evaluate(string what, FileSystemSecurity security, bool ownerVouchedByParent = false)
+    internal static string? Evaluate(string what, FileSystemSecurity security, bool ownerVouchedByParent = false,
+        bool strict = false)
     {
         var owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
         if (owner is null)
@@ -102,12 +104,12 @@ internal static class TrustedFile
             if (rule.AccessControlType != AccessControlType.Allow)
                 continue;
             // An inherit-only entry applies to what is created below, not to this object.
-            if (rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly))
+            if (!strict && rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly))
                 continue;
 
             var sid = rule.IdentityReference as SecurityIdentifier;
             // The owner has been accepted above, so its stand-ins are too.
-            if (sid == CreatorOwner || sid == OwnerRights || AdminMembership.IsKnownAdministrator(sid))
+            if ((!strict && (sid == CreatorOwner || sid == OwnerRights)) || AdminMembership.IsKnownAdministrator(sid))
                 continue;
 
             var rights = (int)rule.FileSystemRights;
