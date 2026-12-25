@@ -172,6 +172,8 @@ internal static class DataDirectoryGuard
                         break;
 
                     case Action.Normalise:
+                        if (lockAcl && RestrictExposedKey(entry, notes))
+                            break;
                         if (lockAcl)
                         {
                             Normalise(entry);
@@ -183,7 +185,7 @@ internal static class DataDirectoryGuard
                     default:
                         // An administrator's file stays, but an entry of its own that lets
                         // others write it goes: it inherits the folder's ACL instead.
-                        if (lockAcl && entry is FileInfo file &&
+                        if (lockAcl && !RestrictExposedKey(entry, notes) && entry is FileInfo file &&
                             TrustedFile.Evaluate(file.FullName, file.GetAccessControl(), ownerVouchedByParent: true) is { } reason)
                         {
                             Normalise(file);
@@ -217,10 +219,71 @@ internal static class DataDirectoryGuard
         }
     }
 
-    /// <summary>Owner Administrators, explicit entries dropped, the folder's ACL inherited again.</summary>
+    private static readonly string[] KeyExtensions = [".pfx", ".p12", ".pem", ".key"];
+
+    /// <summary>The groups that stand for any user of the machine.</summary>
+    private static readonly SecurityIdentifier[] EveryUser =
+    [
+        new(WellKnownSidType.WorldSid, null),
+        new(WellKnownSidType.AuthenticatedUserSid, null),
+        new(WellKnownSidType.InteractiveSid, null),
+        Users
+    ];
+
+    /// <summary>
+    /// Restricts a client certificate key that every user can read to SYSTEM and
+    /// Administrators. False when <paramref name="entry"/> is not such a file.
+    /// </summary>
+    private static bool RestrictExposedKey(FileSystemInfo entry, List<string> notes)
+    {
+        if (entry is not FileInfo file || !KeyExtensions.Contains(file.Extension, StringComparer.OrdinalIgnoreCase))
+            return false;
+
+        var exposed = file.GetAccessControl(AccessControlSections.Access)
+            .GetAccessRules(true, true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                         EveryUser.Contains(rule.IdentityReference) &&
+                         rule.FileSystemRights.HasFlag(FileSystemRights.ReadData));
+        if (!exposed)
+            return false;
+
+        var security = new FileSecurity();
+        security.SetOwner(Administrators);
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(new FileSystemAccessRule(System, FileSystemRights.FullControl, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(Administrators, FileSystemRights.FullControl, AccessControlType.Allow));
+        file.SetAccessControl(security);
+        notes.Add($"Restricted {file.FullName} to SYSTEM and Administrators: every user could read this key");
+        return true;
+    }
+
+    /// <summary>
+    /// Owner Administrators, explicit entries dropped, the folder's ACL inherited again.
+    /// Permissions already locked against non-administrators are left as they are.
+    /// </summary>
     private static void Normalise(FileSystemInfo entry)
     {
-        if (entry is DirectoryInfo dir)
+        var current = entry is DirectoryInfo d
+            ? (FileSystemSecurity)d.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access)
+            : ((FileInfo)entry).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+        if (current.AreAccessRulesProtected &&
+            TrustedFile.Evaluate(entry.FullName, current, ownerVouchedByParent: true) is null)
+        {
+            if (entry is DirectoryInfo lockedDir)
+            {
+                var owner = new DirectorySecurity();
+                owner.SetOwner(Administrators);
+                lockedDir.SetAccessControl(owner);
+            }
+            else
+            {
+                var owner = new FileSecurity();
+                owner.SetOwner(Administrators);
+                ((FileInfo)entry).SetAccessControl(owner);
+            }
+        }
+        else if (entry is DirectoryInfo dir)
         {
             var security = new DirectorySecurity();
             security.SetOwner(Administrators);

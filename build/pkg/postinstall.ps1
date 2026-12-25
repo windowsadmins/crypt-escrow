@@ -129,8 +129,41 @@ function Protect-Entries([IO.DirectoryInfo]$Directory) {
 }
 Protect-Entries (Get-Item -LiteralPath $configDir -Force)
 
-# Children inherit the folder's ACL and nothing else.
-& icacls.exe "$configDir\*" /reset /T /C /Q 2>&1 | Out-Null
+# Children inherit the folder's ACL, which lets Users read. Two kinds do not: a client
+# certificate key that every user could read is restricted to SYSTEM and Administrators,
+# and anything an administrator has already locked down keeps its own permissions.
+function Test-ExposedKey([IO.FileSystemInfo]$Item) {
+    if ($Item -isnot [IO.FileInfo] -or $Item.Extension -notin '.pfx', '.p12', '.pem', '.key') { return $false }
+    # ReadData, GENERIC_ALL, GENERIC_READ
+    $readMask = [long](0x1 -bor 0x10000000 -bor 0x80000000L)
+    foreach ($rule in (Get-Acl -LiteralPath $Item.FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        # Everyone, Authenticated Users, Interactive, Users
+        if ($rule.IdentityReference.Value -notin 'S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-32-545') { continue }
+        if (([long][int]$rule.FileSystemRights -band 0xFFFFFFFFL) -band $readMask) { return $true }
+    }
+    return $false
+}
+
+function Set-ChildAccess([IO.DirectoryInfo]$Directory) {
+    foreach ($item in $Directory.GetFileSystemInfos()) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        try {
+            if (Test-ExposedKey $item) {
+                & icacls.exe $item.FullName /reset /Q | Out-Null
+                & icacls.exe $item.FullName /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' /Q | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "icacls exit $LASTEXITCODE" }
+                Write-Host "Restricted $($item.FullName) to SYSTEM and Administrators: every user could read this key" -ForegroundColor Yellow
+            } elseif (-not (Test-Locked $item.FullName)) {
+                & icacls.exe $item.FullName /reset /Q | Out-Null
+            }
+        } catch {
+            Write-Host "Could not set permissions on $($item.FullName): $_" -ForegroundColor Yellow
+        }
+        if ($item -is [IO.DirectoryInfo]) { Set-ChildAccess $item }
+    }
+}
+Set-ChildAccess (Get-Item -LiteralPath $configDir -Force)
 Write-Host "Secured $configDir" -ForegroundColor Green
 
 # Create logs directory
