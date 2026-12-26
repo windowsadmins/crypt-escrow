@@ -426,6 +426,7 @@ log at Debug level to both the console and the file for that run.
 
 ## Additional Documentation
 
+- [Wiki](https://github.com/windowsadmins/crypt-escrow/wiki) — published from the [`wiki/`](wiki) folder; change a page there by pull request, edits made directly on the wiki are overwritten
 - [Intune CSP/OMA-URI Configuration Guide](docs/INTUNE-CSP-CONFIGURATION.md) — detailed Intune setup with OMA-URI examples and PowerShell scripts
 - [Deployment Guide](deploy/DEPLOYMENT.md) — Cimian deployment, testing, and monitoring
 - [Changelog](CHANGELOG.md) — version history
